@@ -13,8 +13,8 @@ Android follows the desktop's design: the shell browses, then hands off to a ded
 | Piece | Where | What it does |
 |---|---|---|
 | `AndroidPlayerController` | `src/player/` | Stands in for `MpvController` under the same QML name (`mpvController`) and with the same API, so every module's Player view works unchanged. `loadAndPlay` sends the request to `PlayerActivity` over JNI; progress and the end of playback come back as `positionChanged` / `playbackEnded`, as from mpv. |
-| `PlayerActivity`, `RideHud` | `android/src/com/mp240/android/` | Media3 (ExoPlayer) playback, plus the exercise overlay and the ride gate. Files ExoPlayer can't decode carry on in `VlcPlayer` (libVLC); see [Formats ExoPlayer can't play](#formats-exoplayer-cant-play-the-vlc-fallback). |
-| `exercise-core` | `android/exercise-core/` | Plain Kotlin, unit tested on the JVM: difficulty levels, workout programs (`Program.build`) and the gate that decides whether the video may play (`RideGate`). |
+| `PlayerActivity`, `RideHud`, `RideOverview` | `android/src/com/mp240/android/` | Media3 (ExoPlayer) playback, plus the exercise overlay, the ride gate and the end-of-ride overview. Files ExoPlayer can't decode carry on in `VlcPlayer` (libVLC); see [Formats ExoPlayer can't play](#formats-exoplayer-cant-play-the-vlc-fallback). |
+| `exercise-core` | `android/exercise-core/` | Plain Kotlin, unit tested on the JVM: difficulty levels, workout programs (`Program.build`), the gate that decides whether the video may play (`RideGate`) and the ride's totals (`RideStats`). |
 | bike library | `android/vendor/bike-core`, `android/vendor/bike` | soloton's library, vendored unchanged (`android/vendor/UPSTREAM`; refresh with `scripts/sync-bike-lib.sh`). It binds Peloton's own sensor service and reports cadence, power and resistance. |
 | Exercise module | `modules/exercise/`, `src/modules/exercise/` | The **Exercise:Mode** entry in the main menu. Its Ride Check screen shows the bike's live readings, holds the settings, previews the workout, and opens the bike library's diagnostics screen. |
 | `MainActivity`, `TouchPad.qml` | `android/src/...`, `views/Components/` | Input. The tablet is touch-only, so an on-screen pad taps the same keys a gamepad would (`inputManager.tapKey`). Bluetooth gamepads and remotes are mapped to the keys the views already handle. |
@@ -77,11 +77,20 @@ Change both in **Exercise:Mode** (◄ ►), or during a ride: a tap on the video
 |---|---|
 | **STATS** | Switches between Detailed and Minimal. |
 | **CORNER** | Moves the stats to the next corner. |
-| **✕ EXIT** | Stops the video, as BACK does, saving the position. This is the touch way out, because the tablet has no back button. |
+| **✕ EXIT** | Stops the video, as BACK does, saving the position, after the [ride overview](#the-ride-overview) if there was a ride. This is the touch way out, because the tablet has no back button. |
 
 STATS and CORNER are saved, through `PlayerBridge.nativeSaveExerciseSetting`, so the next video starts the same way. Without exercise, only EXIT shows. The controls stay up for 5 seconds.
 
 The HUD covers the screen but takes no taps except on its "no bike" card, so the player's own controls work under it: seek, play/pause, and the gear menu (speed and audio track).
+
+### The ride overview
+
+When the video ends, or the rider leaves with EXIT or BACK, `RideOverview` sums up the ride: time, distance and calories, then the average, lowest and highest speed, cadence and resistance. OK, BACK or a tap closes it.
+
+- The shell hears that playback ended only once the overview is closed, so autoplay's next episode waits for the rider. After 5 minutes the overview lets the tablet sleep, which closes it.
+- Only time spent pedalling counts (`RideStats` in exercise-core), whether or not the video was playing. With under 10 seconds of pedalling there is no overview. Leaving with Home or the power button skips it.
+- **Speed and distance are estimates.** The bike reports no speed, so it's worked out from power: the speed that power would hold on a flat, windless road, for an 85 kg rider and bike. Peloton's own numbers may differ. Shown in miles or kilometres, by the tablet's region.
+- **Calories** are estimated from power too, taking 24% of the energy burned as reaching the pedals.
 
 ### Trying it without a bike
 
@@ -225,6 +234,7 @@ adb shell am start -n com.mp240.app/dev.soloton.bike.BikeDiagnosticsActivity
 
 ## Not yet verified
 
+- **The ride overview on a real bike:** it was checked on the emulator with the simulated bike, whose power is made up from cadence and resistance.
 - **Streaming from a network share on the bike:** browsing is confirmed, but not playback over the bike's Wi-Fi (watch for stutter on high-bitrate files).
 - **Plex, Jellyfin and Emby streams** through ExoPlayer, including HTTPS through the bundled OpenSSL 1.1 and Plex sign-in. Only local files were played on the emulator.
 - **A Bluetooth gamepad or remote** on the tablet.

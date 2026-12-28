@@ -7,6 +7,7 @@ import android.os.Looper
 import com.mp240.exercise.RideSample
 import dev.soloton.bike.BikePaceSource
 import dev.soloton.bike.BikeState
+import kotlin.math.pow
 
 /**
  * The one connection to the bike's sensor service, shared by everything in the process that reads
@@ -43,13 +44,14 @@ object Bike {
         if (--users == 0) main.postDelayed(stopLater, RELEASE_DELAY_MS)
     }
 
-    /** A snapshot for the ride gate. */
+    /** A snapshot for the ride gate and the ride's stats. */
     fun sample(s: BikePaceSource): RideSample {
         val live = s.isLive
         return RideSample(
             live = live,
             rpm = if (live) s.sensors.latest?.cadenceRpm ?: 0f else 0f,
             resistance = if (live) s.resistance.fraction * 100f else 0f,
+            watts = watts(s),
         )
     }
 
@@ -66,7 +68,10 @@ object Bike {
  * rider nudges it with the keys (up/down: cadence, page up/down or [ and ]: resistance).
  */
 class SimulatedBike(var rpm: Float, var resistance: Float) {
-    fun sample() = RideSample(live = true, rpm = rpm, resistance = resistance)
+    fun sample() = RideSample(live = true, rpm = rpm, resistance = resistance, watts = watts())
+
+    /** Roughly what a bike would report, so a simulated ride has a plausible speed: 65 W at 70/30, 220 W at 90/50. */
+    private fun watts() = 220f * (rpm * resistance / 4500f).pow(1.6f)
 
     fun nudgeRpm(delta: Float) {
         rpm = (rpm + delta).coerceIn(0f, 150f)

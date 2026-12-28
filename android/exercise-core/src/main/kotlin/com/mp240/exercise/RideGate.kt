@@ -8,6 +8,8 @@ data class RideSample(
     val rpm: Float,
     /** The resistance knob, 0..100. */
     val resistance: Float,
+    /** The rider's output, for [RideStats]; the gate ignores it. */
+    val watts: Float = 0f,
 )
 
 /**
