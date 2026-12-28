@@ -35,6 +35,7 @@ import com.mp240.android.smb.SmbLog
 import com.mp240.android.smb.SmbOrDefaultDataSource
 import com.mp240.exercise.Program
 import com.mp240.exercise.RideGate
+import com.mp240.exercise.RideStats
 import dev.soloton.bike.BikePaceSource
 import org.videolan.libvlc.util.VLCVideoLayout
 import java.io.File
@@ -46,6 +47,9 @@ import java.io.File
  * In exercise mode a [RideGate] decides whether the video may play: the rider has to hold the
  * program's cadence and resistance, and the video pauses when they drop below for more than a few
  * seconds. [RideHud] shows the target, the rider's numbers and the shape of the ride.
+ *
+ * When a ride's video ends or the rider exits, [RideOverview] sums the ride up. The end is reported to
+ * C++ only once the rider closes it, so autoplay's next episode doesn't cover it.
  *
  * Playback is ExoPlayer's. When ExoPlayer can't decode a file (the tablet's Android 7 decoders
  * refuse XviD and DivX AVIs, it has no Theora at all), the same item carries on in [VlcPlayer]
@@ -76,6 +80,11 @@ class PlayerActivity : Activity() {
     private val handler = Handler(Looper.getMainLooper())
     private var ended = false
 
+    /** How playback ended, while [RideOverview] is up and before C++ has been told. */
+    private class End(val positionMs: Int, val durationMs: Int, val reason: String)
+    private var pendingEnd: End? = null
+    private var overviewShownAtMs = 0L
+
     /** What the rider has asked for with play/pause; the gate may still hold the video. */
     private var userWantsPlay = true
 
@@ -88,6 +97,7 @@ class PlayerActivity : Activity() {
     /** Set when the rider chose to watch without a bike after "bike not connected". */
     private var exerciseWaived = false
     private var lastStatus: RideGate.Status? = null
+    private val stats = RideStats()
 
     private val exercising get() = request.exercise.enabled && !exerciseWaived
 
@@ -100,7 +110,7 @@ class PlayerActivity : Activity() {
 
     private val report = object : Runnable {
         override fun run() {
-            if (!ended) {
+            if (!ended && pendingEnd == null) {
                 PlayerBridge.nativeProgress(request.session, player.currentPosition.toInt(), durationMs().toInt(), player.currentMediaItemIndex)
             }
             handler.postDelayed(this, REPORT_MS)
@@ -217,7 +227,7 @@ class PlayerActivity : Activity() {
 
     private val exoListener = object : Player.Listener {
         override fun onPlaybackStateChanged(state: Int) {
-            if (state == Player.STATE_ENDED) finishWith(REASON_EOF)
+            if (state == Player.STATE_ENDED) endRide(REASON_EOF)
         }
 
         override fun onPlayerError(error: PlaybackException) {
@@ -226,7 +236,7 @@ class PlayerActivity : Activity() {
                 handler.post { fallBackToVlc("ExoPlayer: ${error.errorCodeName}: ${SmbLog.causes(error).last()}") }
             } else {
                 logToShares("Playback failed: ${error.errorCodeName}: ${SmbLog.causes(error).last()}")
-                finishWith(REASON_FAILED)
+                endRide(REASON_FAILED)
             }
         }
 
@@ -245,13 +255,13 @@ class PlayerActivity : Activity() {
 
     private val vlcListener = object : Player.Listener {
         override fun onPlaybackStateChanged(state: Int) {
-            if (state == Player.STATE_ENDED) finishWith(REASON_EOF)
+            if (state == Player.STATE_ENDED) endRide(REASON_EOF)
         }
 
         override fun onPlayerError(error: PlaybackException) {
             Log.w(TAG, "VLC playback failed too: ${error.message}")
             logToShares("Playback failed in VLC too: ${currentUrl()}")
-            finishWith(REASON_FAILED)
+            endRide(REASON_FAILED)
         }
     }
 
@@ -281,7 +291,7 @@ class PlayerActivity : Activity() {
             PlayerBridge.nativeSaveExerciseSetting("stats_corner", hud.corner.label)
             updateButtons()
         }
-        val exitButton = button { finishWith(REASON_STOPPED) }.apply { text = "✕ EXIT" }
+        val exitButton = button { endRide(REASON_STOPPED) }.apply { text = "✕ EXIT" }
         buttonBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             visibility = View.GONE
@@ -338,7 +348,7 @@ class PlayerActivity : Activity() {
 
     /** Carries on with the same item, from the same place, in [VlcPlayer]. */
     private fun fallBackToVlc(why: String) {
-        if (ended || vlc != null) return
+        if (ended || pendingEnd != null || vlc != null) return
         val index = exo.currentMediaItemIndex
         val position = exo.currentPosition
         Log.i(TAG, "switching to VLC at item $index, ${position / 1000}s: $why")
@@ -395,7 +405,7 @@ class PlayerActivity : Activity() {
     private fun durationMs(): Long = player.duration.let { if (it == C.TIME_UNSET) 0L else it }
 
     private fun updateGate() {
-        if (!exercising || ended) {
+        if (!exercising || ended || pendingEnd != null) {
             hud.visibility = View.GONE
             return
         }
@@ -413,7 +423,9 @@ class PlayerActivity : Activity() {
                 gateDurationMs = duration
             }
         val sample = simulated?.sample() ?: bike?.let { Bike.sample(it) } ?: return
-        val status = g.update(SystemClock.elapsedRealtime(), player.currentPosition, sample)
+        val now = SystemClock.elapsedRealtime()
+        stats.update(now, sample)
+        val status = g.update(now, player.currentPosition, sample)
         lastStatus = status
         hud.show(status, g.program, player.currentPosition, bike?.let { Bike.absent(it) } == true, simulated != null)
         applyPlayWhenReady()
@@ -428,7 +440,7 @@ class PlayerActivity : Activity() {
 
     private fun applyPlayWhenReady() {
         val gateOpen = !exercising || lastStatus?.open == true
-        val play = userWantsPlay && gateOpen
+        val play = userWantsPlay && gateOpen && pendingEnd == null
         if (player.playWhenReady != play) player.playWhenReady = play
     }
 
@@ -456,15 +468,20 @@ class PlayerActivity : Activity() {
     }
 
     fun showSkipPrompt(show: Boolean) {
-        skipButton.visibility = if (show) View.VISIBLE else View.GONE
+        skipButton.visibility = if (show && pendingEnd == null) View.VISIBLE else View.GONE
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (event.action != KeyEvent.ACTION_DOWN) return super.dispatchKeyEvent(event)
+        if (pendingEnd != null && event.keyCode in CLOSE_OVERVIEW_KEYS) {
+            if (event.repeatCount == 0) closeOverview()
+            return true
+        }
+        if (pendingEnd != null) return super.dispatchKeyEvent(event)
         val sim = simulated
         when (event.keyCode) {
             KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_MEDIA_STOP -> {
-                finishWith(REASON_STOPPED)
+                endRide(REASON_STOPPED)
                 return true
             }
             KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_BUTTON_A -> {
@@ -510,14 +527,50 @@ class PlayerActivity : Activity() {
 
     // ── Ending ────────────────────────────────────────────────────────────────────────────────
 
+    /**
+     * The video ended or the rider is leaving: shows the ride overview if there was a ride, and
+     * otherwise (or once it is closed) finishes.
+     */
+    private fun endRide(reason: String) {
+        if (ended || pendingEnd != null) return
+        val ride = stats.summary()
+        if (ride == null) {
+            finishWith(reason)
+            return
+        }
+        // Set first: pausing calls back into the listeners.
+        pendingEnd = End(player.currentPosition.toInt(), durationMs().toInt(), reason)
+        overviewShownAtMs = SystemClock.elapsedRealtime()
+        applyPlayWhenReady()
+        playerView.useController = false
+        buttonBar.visibility = View.GONE
+        skipButton.visibility = View.GONE
+        hud.visibility = View.GONE
+        val overview = RideOverview(this, hud.typeface, ride)
+        overview.setOnClickListener { closeOverview() }
+        (hud.parent as FrameLayout).addView(overview, FrameLayout.LayoutParams(-1, -1))
+        // Left up, the overview lets the tablet sleep in the end; onStop then reports the end.
+        handler.postDelayed({
+            playerView.keepScreenOn = false
+            window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }, OVERVIEW_AWAKE_MS)
+    }
+
+    private fun closeOverview() {
+        // A second press or tap on EXIT shouldn't close the overview before it has been seen.
+        if (SystemClock.elapsedRealtime() - overviewShownAtMs < OVERVIEW_MIN_MS) return
+        pendingEnd?.let { finishWith(it.reason) }
+    }
+
     /** Reports the end to C++ exactly once (as MpvController's playbackEnded) and closes. */
     fun finishWith(reason: String) {
         if (ended) return
         ended = true
-        val pos = if (this::player.isInitialized) player.currentPosition.toInt() else 0
-        val dur = if (this::player.isInitialized) durationMs().toInt() else 0
+        val end = pendingEnd
+        val pos = end?.positionMs ?: if (this::player.isInitialized) player.currentPosition.toInt() else 0
+        val dur = end?.durationMs ?: if (this::player.isInitialized) durationMs().toInt() else 0
         gate?.let { Log.i(TAG, "ride: ${it.ridingMs / 1000}s at target, ${it.heldMs / 1000}s held") }
-        PlayerBridge.nativeEnded(request.session, pos, dur, reason)
+        PlayerBridge.nativeEnded(request.session, pos, dur, end?.reason ?: reason)
         if (!isFinishing) finish()
     }
 
@@ -571,6 +624,14 @@ class PlayerActivity : Activity() {
         private const val TICK_MS = 200L
         private const val REPORT_MS = 500L
         private const val SEEK_MS = 10_000L
+        private const val OVERVIEW_MIN_MS = 700L
+        private const val OVERVIEW_AWAKE_MS = 5 * 60_000L
+
+        private val CLOSE_OVERVIEW_KEYS = setOf(
+            KeyEvent.KEYCODE_BACK, KeyEvent.KEYCODE_ESCAPE, KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_MEDIA_STOP,
+            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_BUTTON_A,
+            KeyEvent.KEYCODE_SPACE, KeyEvent.KEYCODE_BUTTON_START,
+        )
 
         /** A path or URL from the shell (local files are plain paths, as mpv takes them). */
         fun toUri(s: String): Uri = if (s.startsWith("/")) Uri.fromFile(File(s)) else Uri.parse(s)
